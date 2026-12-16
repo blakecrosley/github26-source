@@ -74,6 +74,8 @@ class Session:
             neither a copied cookie nor a script on another page is enough.
         left: A digest of the token that was given back, when GitHub had not
             confirmed it yet.
+        pending: They have signed in and not picked any repositories yet, so
+            they do not count as signed in.
         at: When the visitor signed in, in Unix seconds.
     """
 
@@ -83,6 +85,7 @@ class Session:
     private: bool = False
     proof: str = ""
     left: str = ""
+    pending: bool = False
     at: float = field(default=0, compare=False)
 
 
@@ -122,7 +125,7 @@ def seal(session: Session, key: str, now: float | None = None) -> str:
         ValueError: The key is malformed.
     """
     body = json.dumps({"t": session.token, "u": session.user_id, "l": session.login, "p": session.private,
-                       "k": session.proof, "o": session.left, "at": int(time.time() if now is None else now)})
+                       "k": session.proof, "o": session.left, "w": session.pending, "at": int(time.time() if now is None else now)})
     nonce = os.urandom(12)
     return base64.urlsafe_b64encode(nonce + _cipher(key).encrypt(nonce, body.encode(), None)).decode()
 
@@ -152,7 +155,7 @@ def unseal(value: str | None, key: str, now: float | None = None) -> Session | N
         if not 0 <= age <= SESSION_SECONDS:
             return None
         return Session(token=data["t"], user_id=data["u"], login=data["l"], private=bool(data.get("p", True)),
-                       proof=str(data.get("k", "")), left=str(data.get("o", "")), at=data["at"])      # cookies from before there were two apps
+                       proof=str(data.get("k", "")), left=str(data.get("o", "")), pending=bool(data.get("w")), at=data["at"])      # cookies from before there were two apps
     except (InvalidTag, binascii.Error, ValueError, KeyError, TypeError):
         return None
 

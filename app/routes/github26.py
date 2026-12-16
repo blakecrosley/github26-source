@@ -83,10 +83,8 @@ STATE_COOKIE = "gh26_state"
 COOKIE_PATH = "/api/github26"
 CANONICAL = "https://blakecrosley.com"
 INSTALL_URL = "https://github.com/apps/{slug}/installations/new"
-KNOWN_COOKIE = "gh26_known"      # "1" once this browser has picked repositories: it can sign in without picking again
-KNOWN_SECONDS = 400 * 86400
 PRIVATE_STATE = "p."             # how a sign-in state says it went to the app for private repositories
-INSTALL_STATE = "i."             # ... and that it went by way of GitHub's page for picking them
+INSTALL_STATE = "i."             # ... and that it went on to GitHub's page for picking them
 # What the page may do: run its own modules, and talk to this site and to GitHub. Nothing else.
 POLICY = ("default-src 'none'; script-src 'self' {importmap}; worker-src 'self'; connect-src 'self' https://api.github.com; style-src 'self'; font-src 'self'; "
           "img-src 'self' data: blob:; media-src 'self' blob:; form-action 'self'; base-uri 'none'")
@@ -262,11 +260,17 @@ def _origin(request: Request) -> str:
     return str(request.base_url).rstrip("/") if _is_local(request) else CANONICAL
 
 
-def _current(request: Request) -> gh.Session | None:
-    """The session in the sealed cookie, if the request carries a good one."""
+def _held(request: Request) -> gh.Session | None:
+    """The session in the sealed cookie, if the request carries a good one, finished or not."""
     if not settings.is_github26_configured:
         return None
     return gh.unseal(request.cookies.get(COOKIE), settings.GITHUB26_COOKIE_KEY)
+
+
+def _current(request: Request) -> gh.Session | None:
+    """The visitor's session, if they are signed in."""
+    session = _held(request)
+    return None if session is None or session.pending else session
 
 
 def require_session(request: Request) -> gh.Session:
@@ -567,17 +571,17 @@ def _choose_repositories(request: Request) -> RedirectResponse:
 
 
 @api_router.get("/login")
-async def login(request: Request, private: bool = False, again: bool = False) -> RedirectResponse:
+async def login(request: Request, private: bool = False) -> RedirectResponse:
     """Send the visitor to GitHub to sign in.
 
-    Someone new to the app that reads private repositories goes to the page
-    where they pick some, which signs them in too: one screen, and one of the
-    hour's tokens. Someone who has picked before only signs in.
+    Everybody signs in first, whether or not they have picked repositories
+    before. GitHub's page for picking them is no place to start: to someone who
+    already has the app it is a settings page, with nothing to save and no way
+    back here. The callback sends on to it only those who have picked none.
 
     Args:
         request: The request.
         private: Sign in through the app that can read private repositories.
-        again: They say they have picked repositories before.
     """
     _configured()
     _limit(request, "login", LOGIN_LIMIT_PER_MINUTE)
@@ -585,8 +589,6 @@ async def login(request: Request, private: bool = False, again: bool = False) ->
         return _back(request, "failed")        # never the app that asks for more than they chose
     if _until_a_place(private):
         return _back(request, "full" if private else "full-public")
-    if private and settings.GITHUB26_APP_SLUG and not again and request.cookies.get(KNOWN_COOKIE) != "1":
-        return _choose_repositories(request)
     state = (PRIVATE_STATE if private else "") + secrets.token_urlsafe(32)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(_verifier(state).encode()).digest()).rstrip(b"=").decode()
     return _start(request, gh.AUTHORIZE_URL, state, {
@@ -596,7 +598,11 @@ async def login(request: Request, private: bool = False, again: bool = False) ->
 
 @api_router.get("/private")
 async def add_private(request: Request) -> RedirectResponse:
-    """Send the visitor to GitHub to change which repositories the film may read."""
+    """Send the visitor to GitHub to change which repositories the film may read.
+
+    To someone who has the app, GitHub shows a settings page and does not send
+    them back, so the page opens this in a tab of its own.
+    """
     if not settings.GITHUB26_APP_SLUG:
         raise HTTPException(503, "Private repositories are not set up on this server", headers=NO_STORE)
     _configured()
@@ -615,6 +621,18 @@ async def callback(request: Request, code: str = Query("", max_length=200), stat
     matched = _state_matches(request, state)
     # Only the app that takes private repositories is ever installed, so a return without our state is from it.
     private = state.startswith((PRIVATE_STATE, INSTALL_STATE)) if matched else True
+    held = _held(request)
+    waiting = held if held is not None and held.pending and _live(held) and (matched and state.startswith(INSTALL_STATE) or not state) else None
+    if waiting is not None:
+        # Back from picking repositories. The token they signed in with can read them now; GitHub's new code is not
+        # needed, and using it would spend another of the hour's tokens.
+        if setup_action == "request" or "installation_id" in request.query_params and await gh.has_installation(waiting.token):
+            return _signed_in(request, replace(waiting, pending=False), "requested" if setup_action == "request" else "ok")
+        if not code:
+            await _end(waiting.token, waiting.private)
+            response = _back(request, "declined")
+            response.delete_cookie(COOKIE, path=COOKIE_PATH)
+            return response
     if not code:
         return _back(request, "declined" if error == "access_denied" else "requested" if setup_action == "request" else "failed")
     if state and not matched:
@@ -622,20 +640,22 @@ async def callback(request: Request, code: str = Query("", max_length=200), stat
     session = await _sign_in(request, code, state, private)
     if session is None:
         return _back(request, "full" if _until_a_place(private) else "failed")
-    # Their browser was said to have picked repositories before, and GitHub knows of none. They pick some now, and
-    # until they have, they are not signed in: someone who turns back there has shared nothing.
-    if private and settings.GITHUB26_APP_SLUG and "installation_id" not in request.query_params and not setup_action \
-            and not await gh.has_installation(session.token):
-        await _end(session.token, private)
-        return _choose_repositories(request)
-    replaced = _current(request)
-    if replaced is not None and replaced.token and not hmac.compare_digest(replaced.token.encode(), session.token.encode()):
-        await _end(replaced.token, replaced.private, "revoke")
+    if held is not None and held.token and not hmac.compare_digest(held.token.encode(), session.token.encode()):
+        await _end(held.token, held.private, "revoke")
     _Lease(session.token, private, "end_access", (LEASE_SECONDS, *RETRY_AFTER))       # whatever happens, it ends: a visitor may close the tab
-    response = _back(request, "requested" if setup_action == "request" else "ok", session.proof)
-    if private:
-        _set_cookie(request, response, KNOWN_COOKIE, "1", KNOWN_SECONDS)
-    _set_cookie(request, response, COOKIE, gh.seal(session, settings.GITHUB26_COOKIE_KEY), gh.SESSION_SECONDS)
+    if private and settings.GITHUB26_APP_SLUG and "installation_id" not in request.query_params and not await gh.has_installation(session.token):
+        # Their first time. They pick repositories now, and until they have, they are not signed in: someone who turns
+        # back there has shared nothing.
+        response = _choose_repositories(request)
+        _set_cookie(request, response, COOKIE, gh.seal(replace(session, pending=True), settings.GITHUB26_COOKIE_KEY), gh.SESSION_SECONDS)
+        return response
+    return _signed_in(request, session, "requested" if setup_action == "request" else "ok")
+
+
+def _signed_in(request: Request, session: gh.Session, outcome: str) -> RedirectResponse:
+    """Back to the page with the session sealed and the tab's proof in the address."""
+    response = _back(request, outcome, session.proof)
+    _set_cookie(request, response, COOKIE, gh.seal(session, settings.GITHUB26_COOKIE_KEY, now=session.at or None), gh.SESSION_SECONDS)
     return response
 
 
@@ -740,7 +760,7 @@ async def release(request: Request, query: AccessQuery, session: gh.Session = De
 async def logout(request: Request) -> JSONResponse:
     """End the access at GitHub and clear the cookie. When GitHub does not confirm, the server goes on asking."""
     _same_site(request)
-    session = _current(request)
+    session = _held(request)
     revoked = False
     if session is not None:
         if session.token:
