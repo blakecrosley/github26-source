@@ -11,6 +11,7 @@ Sign-in, shaped by OAuth (``api_router``):
 
 JSON, in the site envelope (``api_router``):
     GET  /api/github26/v1/session        is sign-in available, and who is signed in
+    GET  /api/github26/v1/year/{name}    anybody's public daily counts, and links to share them; no sign-in
     GET  /api/github26/v1/line           is there room for another sign-in this hour
     POST /api/github26/v1/access         hand the token to the tab that signed in
     POST /api/github26/v1/release        the year is read: end the access, keep who it was for the share links
@@ -46,6 +47,7 @@ from pydantic import BaseModel, Field
 
 from app import github26 as gh
 from app import github26_card as cards
+from app import github26_public as public
 from app.github26_show import coloured
 from app.config import settings
 from app.i18n.config import SUPPORTED_LOCALES
@@ -95,6 +97,7 @@ _limiter = InMemoryRateLimiter()
 LOGIN_LIMIT_PER_MINUTE = 60     # an office can share one address
 ACCESS_LIMIT_PER_MINUTE = 10
 LINE_LIMIT_PER_MINUTE = 20
+NAMES_LIMIT_PER_MINUTE = 30      # names one address may look up
 LINKS_LIMIT_PER_MINUTE = 30
 # GitHub gives an app 2,000 tokens an hour and refuses everybody once they are gone. A few are kept back
 # for people who are already on GitHub's side when the hour fills.
@@ -119,6 +122,7 @@ class SessionState(BaseModel):
     configured: bool
     login: str | None
     private: bool
+    names: bool = Field(description="Whether anybody's public year can be looked up by name here")
     access: bool = Field(description="Whether the site can still read this visitor's GitHub; false once it has given its access back")
 
 
@@ -141,6 +145,16 @@ class Line(BaseModel):
 
     open: bool
     seconds: int = Field(description="How long until the next place, when there is none now")
+
+
+class PublicYear(BaseModel):
+    """What a stranger can see of somebody's year."""
+
+    login: str
+    calendar: list[tuple[str, int, int]]
+    before: int
+    today: str
+    links: dict[str, tuple[int, str]] = Field(description="Each number their last card can carry, by kind, and its address under /github26/")
 
 
 class LoggedOut(BaseModel):
@@ -186,6 +200,11 @@ class AccessEnvelope(BaseModel):
 
 class LineEnvelope(BaseModel):
     data: Line
+    errors: list[str] = []
+
+
+class PublicYearEnvelope(BaseModel):
+    data: PublicYear
     errors: list[str] = []
 
 
@@ -625,8 +644,31 @@ async def session_state(request: Request) -> JSONResponse:
     """Say whether sign-in is available and who, if anyone, is signed in."""
     session = _current(request)
     state = SessionState(configured=settings.is_github26_configured, login=session.login if session else None,
-                         private=bool(session and session.private), access=bool(session and _live(session)))
+                         private=bool(session and session.private), access=bool(session and _live(session)),
+                         names=bool(settings.GITHUB26_PUBLIC_TOKEN))
     return JSONResponse(SessionEnvelope(data=state).model_dump(), headers=NO_STORE)
+
+
+@api_router.get("/v1/year/{name}", response_model=PublicYearEnvelope,
+                responses={404: {"description": "Nobody has that name"}, 503: {"description": "GitHub cannot be asked now"}})
+async def public_year(request: Request, name: str = Path(..., max_length=39)) -> JSONResponse:
+    """Anybody's public daily counts. The links are made here from GitHub's own answer, so their numbers are GitHub's."""
+    if not settings.GITHUB26_PUBLIC_TOKEN:
+        raise HTTPException(503, "Names cannot be looked up on this server", headers=NO_STORE)
+    _limit(request, "names", NAMES_LIMIT_PER_MINUTE)
+    try:
+        year = await public.year_of(name, settings.GITHUB26_PUBLIC_TOKEN) if public.NAME.fullmatch(name) else None
+    except public.Busy as e:
+        minutes = -(-e.seconds // 60)
+        raise HTTPException(503, f"GitHub is answering a lot of people. Try again in {'a minute' if minutes < 2 else f'{minutes} minutes'}, or connect your own account.",
+                            headers={"Retry-After": str(e.seconds), **NO_STORE}) from e
+    if year is None:
+        # Not raised: the site answers a raised 404 with its own "not found" page.
+        return JSONResponse({"data": None, "errors": ["Nobody on GitHub has that name."]}, status_code=404, headers=NO_STORE)
+    key = settings.GITHUB26_LINK_KEY
+    links = {kind: (n, f"{year.login}/{cards.seal(cards.Shared(year.login, n, kind), key)}") for kind, n in year.numbers().items()} if key else {}
+    return JSONResponse(PublicYearEnvelope(data=PublicYear(login=year.login, calendar=year.calendar, before=year.before, today=year.today, links=links)).model_dump(),
+                        headers={"Cache-Control": "private, max-age=600"})
 
 
 @api_router.get("/v1/line", response_model=LineEnvelope)

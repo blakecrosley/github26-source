@@ -184,7 +184,7 @@ _pools: _Pools | None = None
 
 
 @asynccontextmanager
-async def _github() -> AsyncIterator[httpx.AsyncClient]:
+async def connection() -> AsyncIterator[httpx.AsyncClient]:
     """Lend the quietest set of connections for one request.
 
     Yields:
@@ -219,7 +219,7 @@ async def exchange_code(code: str, client_id: str, client_secret: str, redirect_
             the app (429), or did not answer (502).
     """
     try:
-        async with _github() as client:
+        async with connection() as client:
             r = await client.post(
                 TOKEN_URL,
                 data={"client_id": client_id, "client_secret": client_secret, "code": code, "redirect_uri": redirect_uri,
@@ -252,7 +252,7 @@ async def has_installation(token: str) -> bool:
         the answer is True: the visitor goes on, and can add some later.
     """
     try:
-        async with _github() as client:
+        async with connection() as client:
             r = await client.get(INSTALLATIONS_URL, params={"per_page": 1}, headers={
                 "Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}", "User-Agent": USER_AGENT})
         return r.status_code != 200 or r.json().get("total_count", 1) > 0
@@ -306,7 +306,7 @@ async def _cancel(url: str, token: str, client_id: str, client_secret: str) -> b
         True if GitHub confirmed, False if it did not.
     """
     try:
-        async with _github() as client:
+        async with connection() as client:
             r = await client.request(
                 "DELETE",
                 url.format(client_id=client_id),
@@ -443,7 +443,7 @@ async def open_session(token: str, proof: str = "") -> Session:
         GitHubError: GitHub refused the token or did not answer.
     """
     try:
-        async with _github() as client:
+        async with connection() as client:
             r = await client.post(GRAPHQL_URL, json={"query": _VIEWER}, headers={"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT})
         viewer = (r.json().get("data") or {}).get("viewer") or {} if r.status_code == 200 else {}
     except (httpx.HTTPError, ValueError, AttributeError) as e:

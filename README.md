@@ -2,7 +2,7 @@
 
 [GitHub 2026 In Review](https://blakecrosley.com/github26) turns your commits of 2026 into a short film. Your browser asks GitHub for them directly. This is the code that does the asking, and the code that signs you in, copied from the site so you can check it.
 
-It is five files out of a larger site, so it does not run by itself.
+It is six files out of a larger site, so it does not run by itself.
 
 | File | Where it runs | What it does |
 |---|---|---|
@@ -10,6 +10,7 @@ It is five files out of a larger site, so it does not run by itself.
 | [`static/github26/reader.js`](static/github26/reader.js) | Your browser | The order the questions are asked in |
 | [`app/github26.py`](app/github26.py) | The server | Trades GitHub's sign-in code for a token, asks whose it is, and ends the access |
 | [`app/routes/github26.py`](app/routes/github26.py) | The server | Every address your browser calls on the site |
+| [`app/github26_public.py`](app/github26_public.py) | The server | Looks up the public daily counts behind a name, with the site's own key and no sign-in |
 | [`app/github26_show.py`](app/github26_show.py) | The server | Colours the queries printed on the page |
 
 ## Check it without trusting any of this
