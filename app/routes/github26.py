@@ -11,22 +11,30 @@ Sign-in, shaped by OAuth (``api_router``):
 
 JSON, in the site envelope (``api_router``):
     GET  /api/github26/v1/session        is sign-in available, and who is signed in
-    GET  /api/github26/v1/profile        calendar + repositories to scan
-    POST /api/github26/v1/commits        one page of one repository's commits (ids in the body, out of every log)
+    GET  /api/github26/v1/line           is there room for another sign-in this hour
+    POST /api/github26/v1/access         hand the token to the tab that signed in
     POST /api/github26/v1/release        the year is read: end the access, keep who it was for the share links
+    POST /api/github26/v1/links          the signed-in visitor's share links
     POST /api/github26/v1/logout         end the access, clear the cookie
 
-The sign-in and data routes sit under /api/ because the locale-redirect worker
-leaves /api/ alone; a redirect in the middle of sign-in would drop the state.
-Nothing is stored: the token lives in the visitor's own cookie (sealed, until
-their year is read, an hour at most) and every answer is ``no-store``. See app/github26.py for what
-is read from GitHub.
+No route here reads commits, and none passes a visitor's question on to GitHub:
+their browser asks GitHub itself (static/github26/github.js). The sign-in and
+data routes sit under /api/ because the locale-redirect worker leaves /api/
+alone; a redirect in the middle of sign-in would drop the state. Nothing is
+stored: the token lives in the visitor's own cookie (sealed, until their year is
+read, an hour at most) and every answer is ``no-store``.
 """
 from __future__ import annotations
 
+import asyncio
+import base64
+import hashlib
 import hmac
 import logging
+import os
 import secrets
+import time
+from collections import deque
 from dataclasses import replace
 from typing import Literal
 from urllib.parse import urlencode
@@ -41,6 +49,7 @@ from app import github26_card as cards
 from app.github26_show import coloured
 from app.config import settings
 from app.i18n.config import SUPPORTED_LOCALES
+from app.security.logging import unnamed
 from app.security.rate_limit import InMemoryRateLimiter, get_client_ip
 
 logger = logging.getLogger(__name__)
@@ -57,6 +66,8 @@ class _NoQueryInAccessLog(logging.Filter):
         args = record.args
         if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str) and args[2].startswith("/api/github26/"):
             record.args = (*args[:2], args[2].split("?", 1)[0], *args[3:])
+        elif isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str) and "/github26/" in args[2]:
+            record.args = (*args[:2], unnamed(args[2]), *args[3:])
         return True
 
 
@@ -69,17 +80,37 @@ COOKIE = "gh26"
 STATE_COOKIE = "gh26_state"
 COOKIE_PATH = "/api/github26"
 CANONICAL = "https://blakecrosley.com"
+INSTALL_URL = "https://github.com/apps/{slug}/installations/new"
+KNOWN_COOKIE = "gh26_known"      # "1" once this browser has picked repositories: it can sign in without picking again
+KNOWN_SECONDS = 400 * 86400
 PRIVATE_STATE = "p."             # how a sign-in state says it went to the app for private repositories
+INSTALL_STATE = "i."             # ... and that it went by way of GitHub's page for picking them
+# What the page may do: run its own modules, and talk to this site and to GitHub. Nothing else.
+POLICY = ("default-src 'none'; script-src 'self' {importmap}; worker-src 'self'; connect-src 'self' https://api.github.com; style-src 'self'; font-src 'self'; "
+          "img-src 'self' data: blob:; media-src 'self' blob:; form-action 'self'; base-uri 'none'")
 NO_STORE = {"Cache-Control": "no-store, no-cache, private"}
 
-# One film is a few hundred page reads. The limits stop a script from using
-# the routes as a GitHub proxy; a person never reaches them.
+# A person never reaches these limits; a script does.
 _limiter = InMemoryRateLimiter()
-LOGIN_LIMIT_PER_MINUTE = 10
-PROFILE_LIMIT_PER_MINUTE = 12
-COMMITS_LIMIT_PER_MINUTE = 900
+LOGIN_LIMIT_PER_MINUTE = 60     # an office can share one address
+ACCESS_LIMIT_PER_MINUTE = 10
+LINE_LIMIT_PER_MINUTE = 20
 LINKS_LIMIT_PER_MINUTE = 30
-CARD_LIMIT_PER_MINUTE = 60          # preview pictures one address may ask to have drawn
+# GitHub gives an app 2,000 tokens an hour and refuses everybody once they are gone. A few are kept back
+# for people who are already on GitHub's side when the hour fills.
+SIGN_INS_PER_HOUR = 1900
+# An address that keeps bringing codes GitHub refuses is using up everybody's tokens.
+REFUSED_CODES_PER_HOUR = 10
+_refused: dict[str, deque[float]] = {}
+# The site's accesses that are not yet over: the token, whose app it is from, and the task that will end it.
+LEASE_SECONDS = 1200             # a reading takes a minute or two; nobody needs the access for longer than this
+RETRY_AFTER = (5, 30, 120, 600)  # when GitHub does not confirm that an access is over, ask again after so many seconds
+_leases: dict[str, "_Lease"] = {}
+# When each app's tokens of the last hour were asked for. The site is one process, so this is all of them.
+_sign_ins: dict[bool, deque[float]] = {False: deque(), True: deque()}
+_refused_until: dict[bool, float] = {False: 0, True: 0}       # GitHub itself said the app has none left
+MOST_DRAWINGS = 200              # preview pictures waiting to be drawn
+CARD_LIMIT_PER_MINUTE = 600         # preview pictures one address may ask to have drawn; a network asks for every link posted on it
 
 
 class SessionState(BaseModel):
@@ -91,42 +122,25 @@ class SessionState(BaseModel):
     access: bool = Field(description="Whether the site can still read this visitor's GitHub; false once it has given its access back")
 
 
-class Repo(BaseModel):
-    """One repository to scan."""
+class Access(BaseModel):
+    """What the visitor's browser needs to ask GitHub itself."""
 
-    id: str
-    name: str
-    owner: str
-    private: bool
-
-
-class Profile(BaseModel):
-    """The calendar and the repositories to scan (see github26.fetch_profile)."""
-
+    token: str
+    user: str = Field(description="Their GraphQL node id, which picks out their own commits")
     login: str
-    calendar: list[tuple[str, int, int]]
-    before: int
-    since: str
-    until: str
-    repos: list[Repo]
-    more_repos: bool
 
 
-class CommitPage(BaseModel):
-    """One page of commits: rows are [unix seconds, short id, signer]."""
+class AccessQuery(BaseModel):
+    """What the tab that signed in was given to show for it."""
 
-    total: int
-    rows: list[tuple[int, str, str]]
-    next: str | None
+    proof: str = Field(min_length=20, max_length=100)
 
 
-class CommitsQuery(BaseModel):
-    """Which page of which repository to read."""
+class Line(BaseModel):
+    """Whether another sign-in fits in this hour."""
 
-    repo: str = Field(max_length=200)
-    since: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}T00:00:00Z$")
-    until: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}T00:00:00Z$")
-    cursor: str | None = Field(None, max_length=300)
+    open: bool
+    seconds: int = Field(description="How long until the next place, when there is none now")
 
 
 class LoggedOut(BaseModel):
@@ -145,6 +159,7 @@ class Number(BaseModel):
 class LinksQuery(BaseModel):
     """The numbers on the visitor's last card."""
 
+    login: str = Field(max_length=100, description="Whose film the numbers are from; it must be who is signed in")
     numbers: list[Number] = Field(min_length=1, max_length=len(cards.KINDS))
 
 
@@ -164,13 +179,13 @@ class SessionEnvelope(BaseModel):
     errors: list[str] = []
 
 
-class ProfileEnvelope(BaseModel):
-    data: Profile
+class AccessEnvelope(BaseModel):
+    data: Access
     errors: list[str] = []
 
 
-class CommitsEnvelope(BaseModel):
-    data: CommitPage
+class LineEnvelope(BaseModel):
+    data: Line
     errors: list[str] = []
 
 
@@ -191,15 +206,19 @@ def _limit(request: Request, bucket: str, limit: int, who: str | None = None) ->
                             headers={"Retry-After": str(reset), **NO_STORE})
 
 
+def _has_public_app() -> bool:
+    """Whether the app with no permissions is set up, both halves of it. The page's offer and the sign-in ask this same question."""
+    return bool(settings.GITHUB26_SIGNIN_CLIENT_ID and settings.GITHUB26_SIGNIN_CLIENT_SECRET)
+
+
 def _app(private: bool) -> tuple[str, str]:
     """The client id and secret of one of the two GitHub Apps.
 
-    Signing in uses an app with no permissions, so GitHub's consent screen asks
-    for an identity and nothing else. Only a visitor who chooses to add private
-    repositories meets the app that can be given them. Where the first is not
-    set up, the second does both.
+    "Public information only" uses an app with no permissions, so GitHub's
+    consent screen asks for an identity and nothing else. Where that app is not
+    set up the page does not offer it and login refuses it.
     """
-    if not private and settings.GITHUB26_SIGNIN_CLIENT_ID and settings.GITHUB26_SIGNIN_CLIENT_SECRET:
+    if not private:
         return settings.GITHUB26_SIGNIN_CLIENT_ID, settings.GITHUB26_SIGNIN_CLIENT_SECRET
     return settings.GITHUB26_CLIENT_ID, settings.GITHUB26_CLIENT_SECRET
 
@@ -216,7 +235,7 @@ def _is_local(request: Request) -> bool:
     Read from the address and not from APP_ENV, which the live service does
     not set. Anything that is not plainly local is treated as the live site.
     """
-    return request.url.hostname in ("localhost", "127.0.0.1")
+    return request.url.hostname in ("localhost", "127.0.0.1") and not os.getenv("RAILWAY_ENVIRONMENT")
 
 
 def _origin(request: Request) -> str:
@@ -240,13 +259,6 @@ def require_session(request: Request) -> gh.Session:
     return session
 
 
-def require_access(session: gh.Session = Depends(require_session)) -> gh.Session:
-    """Dependency: a session that can still read GitHub, or 401."""
-    if not session.token:
-        raise HTTPException(401, "The access to GitHub has been given back. Connect again to read it again", headers=NO_STORE)
-    return session
-
-
 def _same_site(request: Request) -> None:
     """Refuse a state-changing request that another site's page sent."""
     origin = request.headers.get("origin")
@@ -262,50 +274,156 @@ def _set_cookie(request: Request, response: Response, name: str, value: str, max
                         secure=secure, samesite="lax")
 
 
-def _failed(e: gh.GitHubError) -> JSONResponse:
-    """Turn a GitHub failure into the route's answer."""
-    response = JSONResponse({"data": None, "errors": [str(e)]}, status_code=e.status, headers=NO_STORE)
-    if e.status == 401:
-        response.delete_cookie(COOKIE, path=COOKIE_PATH)
-    if e.status == 503:
-        response.headers["Retry-After"] = "1"
+def _back(request: Request, outcome: str, proof: str = "") -> RedirectResponse:
+    """Send the visitor back to the page after sign-in, state cookie spent.
+
+    The proof goes in the address's fragment, which browsers keep to
+    themselves: it is in no log, no Referer and no request.
+    """
+    response = RedirectResponse(f"{_origin(request)}/github26?signin={outcome}{f'#k={proof}' if proof else ''}", status_code=303, headers=NO_STORE)
+    response.delete_cookie(_state_cookie(request.query_params.get("state", "")), path=COOKIE_PATH)
     return response
 
 
-def _back(request: Request, outcome: str) -> RedirectResponse:
-    """Send the visitor back to the page after sign-in, state cookie spent."""
-    response = RedirectResponse(f"{_origin(request)}/github26?signin={outcome}", status_code=303, headers=NO_STORE)
-    response.delete_cookie(STATE_COOKIE, path=COOKIE_PATH)
-    return response
+def _state_cookie(state: str) -> str:
+    """The name of the cookie that keeps a sign-in's state. Each has its own, so two tabs can sign in at once."""
+    return f"{STATE_COOKIE}_{_digest(state)[:8]}"
+
+
+def _until_a_place(private: bool) -> int:
+    """Seconds until the app may ask GitHub for another token; 0 when it may now."""
+    asked, now = _sign_ins[private], time.monotonic()
+    if _refused_until[private] > now:
+        return int(_refused_until[private] - now) + 1
+    while asked and now - asked[0] >= 3600:
+        asked.popleft()
+    return 0 if len(asked) < SIGN_INS_PER_HOUR else int(asked[len(asked) - SIGN_INS_PER_HOUR] + 3600 - now) + 1
+
+
+def _refusals(who: str) -> int:
+    """How many codes from this address GitHub has refused in the last hour."""
+    now = time.monotonic()
+    for address in [a for a, times in _refused.items() if now - times[-1] >= 3600]:
+        del _refused[address]
+    return sum(now - t < 3600 for t in _refused.get(who, ()))
+
+
+def _verifier(state: str) -> str:
+    """The PKCE code verifier that belongs to a sign-in's state. Only this server can work it out."""
+    made = hmac.new(settings.GITHUB26_COOKIE_KEY.encode(), b"pkce:" + state.encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(made).rstrip(b"=").decode()
 
 
 def _state_matches(request: Request, state: str) -> bool:
     """Whether the callback carries the state this browser's sign-in started with."""
-    expected = request.cookies.get(STATE_COOKIE) or ""
+    expected = request.cookies.get(_state_cookie(state)) or ""
     return bool(expected) and hmac.compare_digest(expected.encode(), state.encode())
 
 
-async def _sign_in(request: Request, code: str, started_here: bool, private: bool) -> gh.Session | None:
+class _Lease:
+    """An access the site still holds, and the task that will end it.
+
+    Attributes:
+        token: The token.
+        private: Which app gave it.
+        ask: What ends it: github26.end_access for a visit that is over,
+            github26.revoke for a token a newer sign-in has replaced.
+        task: Waits, and then ends it.
+    """
+
+    def __init__(self, token: str, private: bool, ask: str, waits: tuple[float, ...]) -> None:
+        self.token, self.private, self.ask = token, private, ask
+        self.task = asyncio.create_task(self._insist(waits))
+        _leases[token] = self
+
+    async def _insist(self, waits: tuple[float, ...]) -> None:
+        """Ask GitHub to end it after each wait, until it confirms."""
+        for seconds in waits:
+            await asyncio.sleep(seconds)
+            if await self.confirmed():
+                break
+        else:
+            logger.warning("github26: GitHub never confirmed that an access is over; the token expires by itself")
+        if _leases.get(self.token) is self:
+            del _leases[self.token]
+
+    async def confirmed(self) -> bool:
+        """Ask GitHub once."""
+        return await getattr(gh, self.ask)(self.token, *_app(self.private))
+
+
+def _digest(text: str) -> str:
+    """A short name for something that must not be written down itself."""
+    return hashlib.sha256(text.encode()).hexdigest()[:24]
+
+
+async def _end(token: str, private: bool, ask: str = "end_access") -> bool:
+    """End an access now. When GitHub does not confirm, go on asking in the background."""
+    held = _leases.pop(token, None)
+    if held is not None:
+        held.task.cancel()
+    if await getattr(gh, ask)(token, *_app(private)):
+        return True
+    _Lease(token, private, ask, RETRY_AFTER)
+    return False
+
+
+async def end_every_access() -> None:
+    """The server is stopping: end what it holds now, because nobody will remember to later."""
+    held = list(_leases.values())
+    if held:
+        logger.warning("github26: stopping; ending %d accesses", len(held))
+        for lease in held:
+            lease.task.cancel()
+        await asyncio.wait([asyncio.create_task(lease.confirmed()) for lease in held], timeout=8)
+        _leases.clear()
+
+
+def _live(session: gh.Session) -> bool:
+    """Whether the site's access is still on: it was not given back, and its time is not up."""
+    return bool(session.token) and time.time() - session.at < LEASE_SECONDS
+
+
+async def _sign_in(request: Request, code: str, state: str, private: bool) -> gh.Session | None:
     """Trade the code for a session, or return None when it must not be used.
 
-    GitHub also lands on the callback after the app is installed on more
-    repositories, with a code but no state of ours. Without a state anyone
-    could send a visitor a link that signs them in as someone else, so such a
-    callback may only renew the session this browser already holds: the code
-    must belong to the same GitHub account. A token for any other account is
-    cancelled at once.
+    Args:
+        request: The callback's request.
+        code: GitHub's one-time code.
+        state: The state this browser's sign-in started with, or "" when the
+            callback carries none of ours. GitHub also lands here after the app
+            is given more repositories, with a code but no state. Without one
+            anyone could send a visitor a link that signs them in as someone
+            else, so such a callback may only renew the session this browser
+            already holds: the code must belong to the same GitHub account. A
+            token for any other account is cancelled at once.
+        private: Which app the code is from.
     """
-    current = None if started_here else _current(request)
-    if not started_here and (current is None or not request.query_params.get("installation_id")):
+    current = None if state else _current(request)
+    if not state and (current is None or not request.query_params.get("installation_id")):
+        return None
+    verifier = _verifier(state) if state and not state.startswith(INSTALL_STATE) else None
+    who = get_client_ip(request)
+    if _refusals(who) >= REFUSED_CODES_PER_HOUR:
+        return None
+    _sign_ins[private].append(time.monotonic())
+    try:
+        token = await gh.exchange_code(code, *_app(private), f"{_origin(request)}/api/github26/callback", verifier)
+    except gh.GitHubError as e:
+        if e.status == 400:
+            _refused.setdefault(who, deque(maxlen=REFUSED_CODES_PER_HOUR)).append(time.monotonic())
+        elif e.status == 429:                  # the count here began again with the server, and GitHub's did not
+            _refused_until[private] = time.monotonic() + 300
+        logger.warning("github26 sign-in failed: %s", e)
         return None
     try:
-        token = await gh.exchange_code(code, *_app(private), f"{_origin(request)}/api/github26/callback")
-        session = replace(await gh.open_session(token), private=private)
+        session = replace(await gh.open_session(token, secrets.token_urlsafe(24)), private=private)
     except gh.GitHubError as e:
+        await _end(token, private)
         logger.warning("github26 sign-in failed: %s", e)
         return None
     if current is not None and not hmac.compare_digest(current.user_id.encode(), session.user_id.encode()):
-        await gh.revoke(token, *_app(private))
+        await _end(token, private, "revoke")
         logger.warning("github26 callback without state for a different account: refused")
         return None
     return session
@@ -318,10 +436,29 @@ async def github26_page(request: Request) -> Response:
 
 
 def _page(request: Request, shared: cards.Shared | None, address: str | None) -> Response:
-    """Render the page, opening on the year or on the number a shared link carries."""
-    return request.app.state.templates.TemplateResponse(
-        request, "pages/github26.html", {"queries": [(title, coloured(query)) for title, query in gh.QUERIES], "shared": shared, "address": address,
-                                          "gentle": bool(settings.GITHUB26_SIGNIN_CLIENT_ID)})
+    """Render the page, opening on the year or on the number a shared link carries.
+
+    Its content policy is stricter than the site's. It is sent as a header, and
+    written in the page as well, because the edge puts the site's own in the
+    header's place; a browser holds the page to both.
+    """
+    policy: list[str] = []
+
+    def allow(importmap: str) -> str:
+        policy.append(POLICY.format(importmap=_csp_hash(importmap)))
+        return policy[0]
+
+    response = request.app.state.templates.TemplateResponse(
+        request, "pages/github26.html", {"queries": [(title, coloured(query)) for title, query in gh.QUERIES],
+                                          "asked": dict(zip(("viewer", "calendar", "repos", "history"), (query for _, query in gh.QUERIES))),
+                                          "policy": allow, "shared": shared, "address": address, "gentle": _has_public_app()})
+    response.headers["Content-Security-Policy"] = policy[0] + "; frame-ancestors 'none'"
+    return response
+
+
+def _csp_hash(script: str) -> str:
+    """The content-security-policy name of an inline script, so that it may run and no other may."""
+    return f"'sha256-{base64.b64encode(hashlib.sha256(str(script).encode()).digest()).decode()}'"
 
 
 def _shared(login: str, code: str) -> cards.Shared:
@@ -330,6 +467,34 @@ def _shared(login: str, code: str) -> cards.Shared:
     if shared is None:
         raise HTTPException(404, "No such link")
     return shared
+
+
+_drawing: dict[cards.Shared, asyncio.Task] = {}
+
+
+async def _drawn(shared: cards.Shared) -> bytes:
+    """A preview picture. People who ask for the same one at the same time share the drawing of it, and two are drawn at once."""
+    task = _drawing.get(shared)
+    if task is None:
+        if len(_drawing) >= MOST_DRAWINGS:
+            raise HTTPException(503, "Too many pictures are being drawn; try again in a moment", headers={"Retry-After": "5", **NO_STORE})
+
+        async def draw() -> bytes:
+            try:
+                async with _easels():
+                    return await run_in_threadpool(cards.render, shared)
+            finally:
+                _drawing.pop(shared, None)
+
+        task = _drawing[shared] = asyncio.create_task(draw())
+    return await asyncio.shield(task)
+
+
+def _easels(made: dict = {}) -> asyncio.Semaphore:  # noqa: B006  (one for each event loop, kept between calls)
+    loop = asyncio.get_running_loop()
+    if made.get("loop") is not loop:
+        made.update(loop=loop, easels=asyncio.Semaphore(2))
+    return made["easels"]
 
 
 @page_router.api_route("/github26/{login}/{code}.jpg", methods=["GET", "HEAD"])
@@ -342,7 +507,7 @@ async def github26_card(request: Request, login: str = Path(..., max_length=100)
     """
     shared = _shared(login, code)
     _limit(request, "card", CARD_LIMIT_PER_MINUTE)
-    picture = await run_in_threadpool(cards.render, shared)
+    picture = b"" if request.method == "HEAD" else await _drawn(shared)
     return Response(picture, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
@@ -370,63 +535,87 @@ async def github26_shared_localized(request: Request, locale: str = Path(..., ma
     return await github26_shared(request, login, code)
 
 
-def _start(request: Request, url: str, private: bool, query: dict[str, str]) -> RedirectResponse:
-    """Send the visitor to GitHub with a one-time state that also remembers which app they went to."""
-    state = (PRIVATE_STATE if private else "") + secrets.token_urlsafe(32)
+def _start(request: Request, url: str, state: str, query: dict[str, str]) -> RedirectResponse:
+    """Send the visitor to GitHub with a one-time state, kept in a cookie to compare on the way back."""
     response = RedirectResponse(f"{url}?{urlencode({**query, 'state': state})}", status_code=303, headers=NO_STORE)
-    _set_cookie(request, response, STATE_COOKIE, state, 600)
+    _set_cookie(request, response, _state_cookie(state), state, 900)
     return response
 
 
 def _choose_repositories(request: Request) -> RedirectResponse:
-    """Send the visitor to GitHub's list of their repositories, to pick the ones the film may read."""
-    return _start(request, f"https://github.com/apps/{settings.GITHUB26_APP_SLUG}/installations/new", True, {})
+    """Send the visitor to GitHub's page for picking the repositories the film may read. It signs them in as well."""
+    return _start(request, INSTALL_URL.format(slug=settings.GITHUB26_APP_SLUG), INSTALL_STATE + secrets.token_urlsafe(32), {})
 
 
 @api_router.get("/login")
-async def login(request: Request, private: bool = False) -> RedirectResponse:
+async def login(request: Request, private: bool = False, again: bool = False) -> RedirectResponse:
     """Send the visitor to GitHub to sign in.
+
+    Someone new to the app that reads private repositories goes to the page
+    where they pick some, which signs them in too: one screen, and one of the
+    hour's tokens. Someone who has picked before only signs in.
 
     Args:
         request: The request.
         private: Sign in through the app that can read private repositories.
-            A visitor who has not chosen any is sent to do that next.
+        again: They say they have picked repositories before.
     """
     _configured()
     _limit(request, "login", LOGIN_LIMIT_PER_MINUTE)
-    return _start(request, gh.AUTHORIZE_URL, private, {
-        "client_id": _app(private)[0] or "", "redirect_uri": f"{_origin(request)}/api/github26/callback"})
+    if not private and not _has_public_app():
+        return _back(request, "failed")        # never the app that asks for more than they chose
+    if _until_a_place(private):
+        return _back(request, "full" if private else "full-public")
+    if private and settings.GITHUB26_APP_SLUG and not again and request.cookies.get(KNOWN_COOKIE) != "1":
+        return _choose_repositories(request)
+    state = (PRIVATE_STATE if private else "") + secrets.token_urlsafe(32)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(_verifier(state).encode()).digest()).rstrip(b"=").decode()
+    return _start(request, gh.AUTHORIZE_URL, state, {
+        "client_id": _app(private)[0] or "", "redirect_uri": f"{_origin(request)}/api/github26/callback",
+        "code_challenge": challenge, "code_challenge_method": "S256"})
 
 
 @api_router.get("/private")
 async def add_private(request: Request) -> RedirectResponse:
-    """Send the visitor to GitHub to choose private repositories. GitHub signs them in again on the way back."""
+    """Send the visitor to GitHub to change which repositories the film may read."""
     if not settings.GITHUB26_APP_SLUG:
         raise HTTPException(503, "Private repositories are not set up on this server", headers=NO_STORE)
     _configured()
     _limit(request, "login", LOGIN_LIMIT_PER_MINUTE)
+    if _until_a_place(True):
+        return _back(request, "full")
     return _choose_repositories(request)
 
 
 @api_router.get("/callback")
-async def callback(request: Request, code: str = Query("", max_length=200),
-                   state: str = Query("", max_length=200)) -> RedirectResponse:
+async def callback(request: Request, code: str = Query("", max_length=200), state: str = Query("", max_length=200),
+                   error: str = Query("", max_length=100), setup_action: str = Query("", max_length=40)) -> RedirectResponse:
     """Finish sign-in: check the state, trade the code, seal the token."""
     _configured()
     _limit(request, "login", LOGIN_LIMIT_PER_MINUTE)
     matched = _state_matches(request, state)
     # Only the app that takes private repositories is ever installed, so a return without our state is from it.
-    private = state.startswith(PRIVATE_STATE) if matched else True
-    session = await _sign_in(request, code, matched, private) if code else None
+    private = state.startswith((PRIVATE_STATE, INSTALL_STATE)) if matched else True
+    if not code:
+        return _back(request, "declined" if error == "access_denied" else "requested" if setup_action == "request" else "failed")
+    if state and not matched:
+        return _back(request, "failed")         # a state, and not ours: somebody else's sign-in, or one long over
+    session = await _sign_in(request, code, state, private)
     if session is None:
-        return _back(request, "failed")
+        return _back(request, "full" if _until_a_place(private) else "failed")
+    # Their browser was said to have picked repositories before, and GitHub knows of none. They pick some now, and
+    # until they have, they are not signed in: someone who turns back there has shared nothing.
+    if private and settings.GITHUB26_APP_SLUG and "installation_id" not in request.query_params and not setup_action \
+            and not await gh.has_installation(session.token):
+        await _end(session.token, private)
+        return _choose_repositories(request)
     replaced = _current(request)
     if replaced is not None and replaced.token and not hmac.compare_digest(replaced.token.encode(), session.token.encode()):
-        await gh.revoke(replaced.token, *_app(replaced.private))
-    # First time through this app: they are signed in, and have not said which repositories yet.
-    first = private and matched and bool(settings.GITHUB26_APP_SLUG) and "installation_id" not in request.query_params
-    response = (_choose_repositories(request) if first and not await gh.has_installation(session.token)
-                else _back(request, "ok"))
+        await _end(replaced.token, replaced.private, "revoke")
+    _Lease(session.token, private, "end_access", (LEASE_SECONDS, *RETRY_AFTER))       # whatever happens, it ends: a visitor may close the tab
+    response = _back(request, "requested" if setup_action == "request" else "ok", session.proof)
+    if private:
+        _set_cookie(request, response, KNOWN_COOKIE, "1", KNOWN_SECONDS)
     _set_cookie(request, response, COOKIE, gh.seal(session, settings.GITHUB26_COOKIE_KEY), gh.SESSION_SECONDS)
     return response
 
@@ -436,45 +625,47 @@ async def session_state(request: Request) -> JSONResponse:
     """Say whether sign-in is available and who, if anyone, is signed in."""
     session = _current(request)
     state = SessionState(configured=settings.is_github26_configured, login=session.login if session else None,
-                         private=bool(session and session.private), access=bool(session and session.token))
+                         private=bool(session and session.private), access=bool(session and _live(session)))
     return JSONResponse(SessionEnvelope(data=state).model_dump(), headers=NO_STORE)
 
 
-@api_router.get("/v1/profile", response_model=ProfileEnvelope,
-                responses={401: {"description": "Not signed in"}, 429: {"description": "Rate limited"},
-                           502: {"description": "GitHub failed"}, 503: {"description": "Sign-in not set up"}})
-async def profile(request: Request, session: gh.Session = Depends(require_access)) -> JSONResponse:
-    """The signed-in visitor's calendar and the repositories to scan."""
-    _limit(request, "profile", PROFILE_LIMIT_PER_MINUTE, session.user_id)
-    try:
-        data = Profile(**await gh.fetch_profile(session))
-    except gh.GitHubError as e:
-        return _failed(e)
-    return JSONResponse(ProfileEnvelope(data=data).model_dump(), headers=NO_STORE)
+@api_router.get("/v1/line", response_model=LineEnvelope)
+async def line(request: Request, private: bool = True) -> JSONResponse:
+    """Say whether GitHub has room for another sign-in, for a page that is waiting for one."""
+    _limit(request, "line", LINE_LIMIT_PER_MINUTE)
+    seconds = _until_a_place(private)
+    return JSONResponse(LineEnvelope(data=Line(open=not seconds, seconds=seconds)).model_dump(), headers=NO_STORE)
 
 
-@api_router.post("/v1/commits", response_model=CommitsEnvelope,
-                responses={401: {"description": "Not signed in"}, 403: {"description": "Cross-site request"},
-                           422: {"description": "Malformed id or cursor"}, 429: {"description": "Rate limited"},
-                           502: {"description": "GitHub failed"}})
-async def commits(request: Request, query: CommitsQuery,
-                  session: gh.Session = Depends(require_access)) -> JSONResponse:
-    """One page of the signed-in visitor's own commits in one repository."""
+@api_router.post("/v1/access", response_model=AccessEnvelope,
+                 responses={401: {"description": "Not signed in, or the access was given back"}, 403: {"description": "Not the tab that signed in"}})
+async def access(request: Request, query: AccessQuery, session: gh.Session = Depends(require_session)) -> JSONResponse:
+    """Hand the token to the tab that signed in, so that it can ask GitHub itself.
+
+    The cookie alone is not enough. The tab also shows the proof it was given
+    in its address, so a script on another page of this site gets nothing.
+    """
     _same_site(request)
-    _limit(request, "commits", COMMITS_LIMIT_PER_MINUTE, session.user_id)
-    if not gh.valid_node_id(query.repo) or (query.cursor is not None and not gh.valid_cursor(query.cursor)):
-        raise HTTPException(422, "The repository id or the cursor is not in GitHub's format", headers=NO_STORE)
-    try:
-        data = CommitPage(**await gh.fetch_commits(session, query.repo, query.since, query.until, query.cursor))
-    except gh.GitHubError as e:
-        return _failed(e)
-    return JSONResponse(CommitsEnvelope(data=data).model_dump(), headers=NO_STORE)
+    _limit(request, "access", ACCESS_LIMIT_PER_MINUTE, session.user_id)
+    if not _live(session):
+        raise HTTPException(401, "The access to GitHub has been given back. Connect again to read it again", headers=NO_STORE)
+    if not session.proof or not hmac.compare_digest(session.proof.encode(), query.proof.encode()):
+        raise HTTPException(403, "This is not the tab that signed in", headers=NO_STORE)
+    return JSONResponse(AccessEnvelope(data=Access(token=session.token, user=session.user_id, login=session.login)).model_dump(), headers=NO_STORE)
 
 
 @api_router.post("/v1/links", response_model=LinksEnvelope, responses={401: {"description": "Not signed in"}})
 async def links(request: Request, query: LinksQuery, session: gh.Session = Depends(require_session)) -> JSONResponse:
-    """Make the signed-in visitor's share links. Nothing is stored: the link is the record."""
+    """Make the signed-in visitor's share links. Nothing is stored: the link is the record.
+
+    The numbers are worked out in the visitor's browser and are taken at their
+    word, as long as a year could hold them.
+    """
     _same_site(request)
+    if query.login.lower() != session.login.lower():
+        raise HTTPException(403, "Somebody else has signed in since", headers=NO_STORE)
+    if any(n.number > cards.LARGEST.get(n.kind, cards.MOST) for n in query.numbers):
+        raise HTTPException(422, "No year has that many days", headers=NO_STORE)
     _limit(request, "links", LINKS_LIMIT_PER_MINUTE, session.user_id)
     key = settings.GITHUB26_LINK_KEY
     if not key:
@@ -484,31 +675,36 @@ async def links(request: Request, query: LinksQuery, session: gh.Session = Depen
 
 
 @api_router.post("/v1/release", response_model=LogoutEnvelope,
-                 responses={401: {"description": "Not signed in"}, 403: {"description": "Cross-site request"}})
-async def release(request: Request, session: gh.Session = Depends(require_session)) -> JSONResponse:
+                 responses={401: {"description": "Not signed in"}, 403: {"description": "Cross-site request, or another sign-in has taken over"}})
+async def release(request: Request, query: AccessQuery, session: gh.Session = Depends(require_session)) -> JSONResponse:
     """The year has been read: end the access at GitHub and drop the token.
 
-    The cookie goes on saying who they are, which is all a share link needs.
-    When GitHub does not confirm, the token is kept so that signing out can
-    try again.
+    The cookie goes on saying who they are, until the hour it began with is
+    over, which is all a share link needs. When GitHub does not confirm, the
+    server goes on asking; the token is gone from the cookie either way.
     """
     _same_site(request)
     _limit(request, "release", LINKS_LIMIT_PER_MINUTE, session.user_id)
-    ended = not session.token or await gh.end_access(session.token, *_app(session.private))
+    if not hmac.compare_digest(session.proof.encode(), query.proof.encode()):
+        raise HTTPException(403, "Another tab has signed in since", headers=NO_STORE)
+    ended = not session.token or await _end(session.token, session.private)
     response = JSONResponse(LogoutEnvelope(data=LoggedOut(revoked=ended)).model_dump(), headers=NO_STORE)
-    if ended:
-        _set_cookie(request, response, COOKIE, gh.seal(replace(session, token=""), settings.GITHUB26_COOKIE_KEY), gh.SESSION_SECONDS)
+    _set_cookie(request, response, COOKIE, gh.seal(replace(session, token="", left=session.left if ended else _digest(session.token)), settings.GITHUB26_COOKIE_KEY, now=session.at),
+                max(1, int(session.at + gh.SESSION_SECONDS - time.time())))
     return response
 
 
 @api_router.post("/v1/logout", response_model=LogoutEnvelope, responses={403: {"description": "Cross-site request"}})
 async def logout(request: Request) -> JSONResponse:
-    """End the access at GitHub and clear the cookie."""
+    """End the access at GitHub and clear the cookie. When GitHub does not confirm, the server goes on asking."""
     _same_site(request)
     session = _current(request)
     revoked = False
     if session is not None:
-        revoked = not session.token or await gh.end_access(session.token, *_app(session.private))
+        if session.token:
+            revoked = await _end(session.token, session.private)
+        else:               # given back already; if GitHub had not confirmed it then, has it since?
+            revoked = session.left not in map(_digest, _leases)
     response = JSONResponse(LogoutEnvelope(data=LoggedOut(revoked=revoked)).model_dump(), headers=NO_STORE)
     response.delete_cookie(COOKIE, path=COOKIE_PATH)
     return response
